@@ -184,7 +184,7 @@ async function callClaude(system, user, imageBase64=null, mediaType=null) {
   const res = await fetch("https://api.anthropic.com/v1/messages", {
     method:"POST",
     headers:{ "Content-Type":"application/json", "x-api-key": apiKey, "anthropic-version":"2023-06-01", "anthropic-dangerous-direct-browser-access":"true" },
-    body:JSON.stringify({ model:"claude-sonnet-4-5", max_tokens:1500, system, messages:[{ role:"user", content }] }),
+    body:JSON.stringify({ model:"claude-sonnet-5-5", max_tokens:1500, system, messages:[{ role:"user", content }] }),
   });
   const data = await res.json();
   if (data.error) throw new Error(data.error.message||"API error")
@@ -216,6 +216,8 @@ function App() {
   const [ruleOrder, setRuleOrder]     = useState(ALL_BUILTIN_RULES.map(r=>r.key));
   const [loading, setLoading]       = useState(true);
   const [toast, setToast]           = useState(null);
+  const [focusRecipeId, setFocusRecipeId] = useState(null);
+  const openRecipe = id => { setFocusRecipeId(id); setTab("recipes"); };
   const [apiKey, setApiKey]         = useState("");
   const [showApiSetup, setShowApiSetup] = useState(false);
 
@@ -398,10 +400,10 @@ function App() {
         </nav>
       </header>
       <main style={S.main}>
-        {tab==="current"  && <PlannerTab {...planProps} planData={currentPlan} savePlan={saveCurrentPlan} saveShopping={saveShopping} isCurrentWeek={true} label="This Week"/>}
-        {tab==="upcoming" && <PlannerTab {...upcomingPlanProps} planData={upcomingPlan} savePlan={saveUpcomingPlan} saveShopping={saveShopping} isCurrentWeek={false} label="Next Week"
+        {tab==="current"  && <PlannerTab {...planProps} openRecipe={openRecipe} planData={currentPlan} savePlan={saveCurrentPlan} saveShopping={saveShopping} isCurrentWeek={true} label="This Week"/>}
+        {tab==="upcoming" && <PlannerTab {...upcomingPlanProps} openRecipe={openRecipe} planData={upcomingPlan} savePlan={saveUpcomingPlan} saveShopping={saveShopping} isCurrentWeek={false} label="Next Week"
             onPromoteToCurrentWeek={async()=>{ await saveCurrentPlan(upcomingPlan); await saveUpcomingPlan({plan:{},schedule:{},diners:{},schoolMeals:{}}); setTab("current"); showToast("Moved to This Week ✓"); }}/>}
-        {tab==="recipes"  && <RecipesTab recipes={recipes} saveRecipes={saveRecipes} family={family} showToast={showToast}/>}
+        {tab==="recipes"  && <RecipesTab recipes={recipes} saveRecipes={saveRecipes} family={family} showToast={showToast} focusRecipeId={focusRecipeId} clearFocus={()=>setFocusRecipeId(null)}/>}
         {tab==="shopping" && <ShoppingTab shopping={shopping} saveShopping={saveShopping} favourites={favourites} saveFavourites={saveFavourites} itemPrefs={itemPrefs} learnItemPref={learnItemPref} classifyItem={classifyItem} pantry={pantry} savePantry={savePantry} categories={categories} showToast={showToast}/>}
         {tab==="freezer"  && <FreezerTab freezer={freezer} saveFreezer={saveFreezer} showToast={showToast} recipes={recipes}/>}
         {tab==="family"   && <FamilyTab family={family} saveFamily={saveFamily} showToast={showToast}/>}
@@ -412,7 +414,7 @@ function App() {
 }
 
 // ── Planner Tab ───────────────────────────────────────────────────────────
-function PlannerTab({ recipes, family, prefs, freezer, freezerIngredients, showToast, DAYS, planData, savePlan, saveShopping, classifyItem, filterPantry, isCurrentWeek, label, onPromoteToCurrentWeek, ruleOrder, categories, favourites }) {
+function PlannerTab({ recipes, family, prefs, freezer, freezerIngredients, showToast, DAYS, planData, saveShopping, classifyItem, filterPantry, isCurrentWeek, label, onPromoteToCurrentWeek, ruleOrder, categories, favourites, openRecipe, savePlan: savePlanRaw }) {
   const [localSchedule, setLocalSchedule] = useState(planData.schedule||{});
   const [localDiners, setLocalDiners]     = useState(()=>{ const d={}; DAYS.forEach(day=>{d[day]=(planData.diners||{})[day]||family.map(m=>m.id);}); return d; });
   const [localSchool, setLocalSchool]     = useState(planData.schoolMeals||{});
@@ -808,7 +810,7 @@ function PlannerTab({ recipes, family, prefs, freezer, freezerIngredients, showT
       await savePlan(newPlanData);
       setLocalPlan(normalised);
       setStep("plan"); showToast(`${label} plan generated ✓ — tap 'Build Shopping List' when ready`);
-    } catch(e) { showToast("Couldn't generate plan. Try again.","#f87171"); }
+    } catch(e) { showToast("Couldn't generate plan: "+(e.message||"unknown error"),"#f87171"); }
     setGenerating(false);
   };
 
@@ -821,32 +823,23 @@ function PlannerTab({ recipes, family, prefs, freezer, freezerIngredients, showT
   const [weekDate, setWeekDate] = useState(planData.weekDate||"");
   const [editingDate, setEditingDate] = useState(false);
 
+  const toLocalISO = d => d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");
   const computeAutoWeekDate = () => {
-    // Find the next (or current) occurrence of DAYS[0] (the week-start day name)
+    // This week = most recent occurrence of the week-start day (today counts). Next week = +7 days.
     const dayNames = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
-    const targetDayName = DAYS[0];
-    const targetIdx = dayNames.indexOf(targetDayName);
+    const targetIdx = dayNames.indexOf(DAYS[0]);
     const today = new Date();
-    const todayIdx = today.getDay();
-    let diff = targetIdx - todayIdx;
-    if (!isCurrentWeek) {
-      // Next week tab — push forward 7 days from this week's occurrence
-      diff = diff < 0 ? diff + 7 : diff;
-      diff += 7;
-    } else {
-      // This week tab — most recent or today occurrence (not future) unless plan is for the upcoming week start
-      if (diff < 0) diff += 7;
-    }
-    const d = new Date(today);
-    d.setDate(today.getDate()+diff);
+    let back = (today.getDay() - targetIdx + 7) % 7;
+    const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - back + (isCurrentWeek ? 0 : 7));
     return d;
   };
 
+  // Always carry the week date along with every save, so other saves can't wipe it
+  const savePlan = (data) => savePlanRaw({ ...data, weekDate: data.weekDate || planData.weekDate || weekDate || toLocalISO(computeAutoWeekDate()) });
+
   useEffect(()=>{
     if (!planData.weekDate) {
-      const auto = computeAutoWeekDate();
-      const iso = auto.toISOString().slice(0,10);
-      setWeekDate(iso);
+      setWeekDate(prev => prev || toLocalISO(computeAutoWeekDate()));
     } else {
       setWeekDate(planData.weekDate);
     }
@@ -1060,7 +1053,9 @@ function PlannerTab({ recipes, family, prefs, freezer, freezerIngredients, showT
                         </div>
                         <div style={{flex:1}}>
                           <div style={{display:"flex",alignItems:"center",gap:"0.4rem"}}>
-                            <div style={{color:meal&&meal!=="—"?"#f5f0e8":"#555",fontSize:"0.95rem"}}>{meal||"—"}</div>
+                            {(()=>{ const rec = meal && recipes.find(r=>r.name===meal); return rec && openRecipe
+                              ? <div onClick={()=>openRecipe(rec.id)} style={{color:"#f5f0e8",fontSize:"0.95rem",cursor:"pointer",textDecoration:"underline",textDecorationColor:"#c9a84c",textUnderlineOffset:"3px"}}>{meal} <span style={{color:"#c9a84c",fontSize:"0.8rem"}}>›</span></div>
+                              : <div style={{color:meal&&meal!=="—"?"#f5f0e8":"#555",fontSize:"0.95rem"}}>{meal||"—"}</div>; })()}
                             {lockedMeals[day]&&<span style={{fontSize:"0.65rem",color:"#c9a84c",background:"#2d2000",padding:"0.1rem 0.35rem",borderRadius:"4px",flexShrink:0}}>🔒 locked</span>}
                           </div>
                           {school&&<div style={{fontSize:"0.72rem",color:"#666",marginTop:"0.2rem"}}>🏫 {school}</div>}
@@ -1756,9 +1751,16 @@ function FamilyTab({ family, saveFamily, showToast }) {
 }
 
 // ── Recipes Tab ───────────────────────────────────────────────────────────
-function RecipesTab({ recipes, saveRecipes, family, showToast }) {
-  const [view, setView]         = useState("list");
-  const [selected, setSelected] = useState(null);
+function RecipesTab({ recipes, saveRecipes, family, showToast, focusRecipeId, clearFocus }) {
+  const [view, setView]         = useState(focusRecipeId?"detail":"list");
+  const [selected, setSelected] = useState(()=>focusRecipeId ? (recipes.find(r=>r.id===focusRecipeId)||null) : null);
+  useEffect(()=>{
+    if (focusRecipeId) {
+      const r = recipes.find(x=>x.id===focusRecipeId);
+      if (r) { setSelected(r); setView("detail"); window.scrollTo(0,0); }
+      if (clearFocus) clearFocus();
+    }
+  },[focusRecipeId]);
   const [confirmDeleteRecipeId, setConfirmDeleteRecipeId] = useState(null);
   const [confirmDeleteIng, setConfirmDeleteIng] = useState(null); // {recipeId, idx}
   const [addMode, setAddMode]   = useState("manual");
@@ -2180,7 +2182,7 @@ function SettingsTab({ prefs, savePrefs, weekStart, saveWeekStart, itemPrefs, sa
   return (
     <div>
       {/* Build version marker — for confirming the latest deploy is live */}
-      <p style={{color:"#444",fontSize:"0.68rem",margin:"0 0 0.75rem",textAlign:"right"}}>Build: 2026-06-27-plural-merge-v9</p>
+      <p style={{color:"#444",fontSize:"0.68rem",margin:"0 0 0.75rem",textAlign:"right"}}>Build: 2026-12-04-recipe-link-v11</p>
       {/* Week start */}
       <div style={{...S.card,marginBottom:"1rem"}}>
         <label style={{color:"#a89f8c",fontSize:"0.82rem",letterSpacing:"0.08em",textTransform:"uppercase",display:"block",marginBottom:"0.75rem"}}>📅 Week starts on</label>
